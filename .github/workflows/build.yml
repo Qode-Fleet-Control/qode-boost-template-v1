@@ -145,6 +145,11 @@ jobs:
           D="$RUNNER_TEMP/devfab"; mkdir -p "$D"
           out="$D/devfab-ci-result.json"
           steps='[]'; failed='[]'; status=passed
+          redact() { # mask credential-shaped strings before they reach the result file
+            sed -E -e 's/(gh[pousr]_|github_pat_|sk-|AKIA|xox[abprs]-)[A-Za-z0-9_-]{12,}/[redacted]/g' \
+              -e 's/(([Bb]earer|[Tt]oken|[Bb]asic) +)[A-Za-z0-9._~+\/=-]{12,}/\1[redacted]/g' \
+              -e 's/(([Pp]assword|[Ss]ecret|[Tt]oken|[Aa]pi[_-]?[Kk]ey|[Aa]ccess[_-]?[Kk]ey)[A-Za-z_]*[=:] *)[^ "'"'"']+/\1[redacted]/g'
+          }
           add() { # $1 = step id, $2 = step name, $3 = "setup" for the fleet.conf step
             local outcome rc tail
             outcome=$(jq -r --arg id "$1" '.[$id].outcome // "skipped"' <<<"$STEPS_JSON")
@@ -152,10 +157,10 @@ jobs:
             [ "$outcome" = skipped ] && [ "$3" != setup ] && return 0
             rc=null; [ -s "$D/$1.rc" ] && rc=$(cat "$D/$1.rc")
             case "$rc" in ''|*[!0-9]*) rc=null ;; esac
-            tail=""; [ -f "$D/$1.log" ] && tail=$(tail -n 150 "$D/$1.log" | tail -c 8192)
+            tail=""; [ -f "$D/$1.log" ] && tail=$(tail -n 150 "$D/$1.log" | redact | tail -c 8192)
             steps=$(jq -c --arg n "$2" --arg o "$outcome" --argjson rc "$rc" --arg t "$tail" \
               '. + [{name: $n, outcome: $o, exit_code: $rc, log_tail: $t}]' <<<"$steps")
-            if [ "$outcome" != success ]; then
+            if [ "$outcome" != success ] && { [ "$outcome" != skipped ] || [ "$3" = setup ]; }; then
               failed=$(jq -c --arg n "$2" '. + [$n]' <<<"$failed")
               if [ "$3" = setup ]; then status=setup_failed; elif [ "$status" = passed ]; then status=failed; fi
             fi
@@ -170,6 +175,7 @@ jobs:
             '{schema: 1, workflow: "build", repo: $repo, sha: $sha, ref: $ref, event: $event,
               run_id: $run_id, run_attempt: $run_attempt, status: $status, steps: $steps,
               failed_steps: $failed}' > "$out"
+          summary="$D/summary.md"
           {
             echo "### Devfab CI result: $status"
             echo
@@ -180,7 +186,9 @@ jobs:
               echo
               echo "⚠ Failed: $(jq -r '.failed_steps | join(", ")' "$out"). Devfab is fixing it, no action needed."
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > "$summary"
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          cat "$summary"
           if [ "$status" != passed ]; then
             echo "::warning title=Devfab CI result::Failed: $(jq -r '.failed_steps | join(", ")' "$out"). Devfab is fixing it, no action needed."
           fi
