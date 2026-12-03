@@ -184,7 +184,7 @@ jobs:
             jq -r '.steps[] | "| \(.name) | \(.outcome) | \(.exit_code // "-") |"' "$out"
             if [ "$status" != passed ]; then
               echo
-              echo "⚠ Failed: $(jq -r '.failed_steps | join(", ")' "$out"). Devfab is fixing it, no action needed."
+              echo "Warning: Failed: $(jq -r '.failed_steps | join(", ")' "$out"). Devfab is fixing it, no action needed."
             fi
           } > "$summary"
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
