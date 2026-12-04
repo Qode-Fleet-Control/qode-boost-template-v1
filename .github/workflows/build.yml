@@ -1,3 +1,5 @@
+# devfab-managed: build v2
+#
 # Build check — does this template still build and run the way the fleet runs it?
 #
 # No secrets, no registry: on every push to main and every pull request, GitHub's runner
@@ -7,6 +9,16 @@
 # behind. A job template (DOCKER_START_CMD empty) builds and its `docker compose run --rm
 # app` must exit 0. A `local` compose profile (a database the stack brings for work off the
 # fleet, where the fleet's own is not there) is started here, since the runner has none.
+#
+# This run is green by design. The check steps are soft-failed (continue-on-error), so a
+# build or probe failure shows as a failed step but does not turn the run red, and GitHub
+# sends no failure mail to the account that pushed. The real result is the last step,
+# "Devfab report": it writes devfab-ci-result.json and uploads it as the artifact
+# devfab-ci-result-<run_attempt> (kept 7 days). Read its `status` ("passed", "failed" or
+# "setup_failed"), never the run's colour. A failure is also marked with a warning in the
+# run summary. Keep the "# devfab-managed: build v2" line first in this file: Devfab keys
+# on it to know the result is in the artifact. Each command runs under an inner `timeout`
+# that is shorter than the job's timeout-minutes, so a hang is reported as a failed step.
 #
 # Shipping an image is a different workflow: manual-deploy.yml ("CI (manual)"), which
 # pushes to Artifact Registry and needs the fleet's GCP secrets and Workload Identity
@@ -33,28 +45,52 @@ jobs:
 
       - name: Read fleet.conf
         id: conf
+        continue-on-error: true
+        shell: bash
         run: |
-          bash -c '. ./fleet.conf >/dev/null 2>&1
-            echo "health=${HEALTH_PATH:-}"
-            if [ -n "${DOCKER_START_CMD:-}" ] || case "${START_CMD:-}" in *"docker compose"*) true;; *) false;; esac
-            then echo "kind=http"; else echo "kind=job"; fi' >> "$GITHUB_OUTPUT"
-          cat "$GITHUB_OUTPUT"
-          if docker compose --profile local config --services 2>/dev/null | grep -qvx app \
-             && [ "$(docker compose config --services | wc -l)" -lt "$(docker compose --profile local config --services | wc -l)" ]; then
-            echo "COMPOSE_PROFILES=local" >> "$GITHUB_ENV"; echo "starting the local profile"
-          fi
+          set -o pipefail
+          D="$RUNNER_TEMP/devfab"; mkdir -p "$D"; rc=0
+          {
+            bash -c '. ./fleet.conf >/dev/null 2>&1
+              echo "health=${HEALTH_PATH:-}"
+              if [ -n "${DOCKER_START_CMD:-}" ] || case "${START_CMD:-}" in *"docker compose"*) true;; *) false;; esac
+              then echo "kind=http"; else echo "kind=job"; fi' >> "$GITHUB_OUTPUT"
+            cat "$GITHUB_OUTPUT"
+            if docker compose --profile local config --services 2>/dev/null | grep -qvx app \
+               && [ "$(docker compose config --services | wc -l)" -lt "$(docker compose --profile local config --services | wc -l)" ]; then
+              echo "COMPOSE_PROFILES=local" >> "$GITHUB_ENV"; echo "starting the local profile"
+            fi
+          } 2>&1 | tee "$D/conf.log" || rc=${PIPESTATUS[0]}
+          echo "$rc" > "$D/conf.rc"
+          exit "$rc"
 
       - name: Job — build and run
+        id: job
         if: steps.conf.outputs.kind == 'job'
+        continue-on-error: true
+        shell: bash
         run: |
+          set -o pipefail
+          D="$RUNNER_TEMP/devfab"; mkdir -p "$D"; rc=0
+          cat > "$D/job.sh" <<'DEVFAB_EOS'
           docker compose build
           docker compose run --rm app
+          DEVFAB_EOS
+          timeout -k 10 3000 bash -e "$D/job.sh" 2>&1 | tee "$D/job.log" || rc=${PIPESTATUS[0]}
+          echo "$rc" > "$D/job.rc"
+          exit "$rc"
 
       - name: HTTP — bin/run, probe, bin/restart, probe, bin/stop
+        id: http
         if: steps.conf.outputs.kind == 'http'
+        continue-on-error: true
+        shell: bash
         env:
           HEALTH: ${{ steps.conf.outputs.health }}
         run: |
+          set -o pipefail
+          D="$RUNNER_TEMP/devfab"; mkdir -p "$D"; rc=0
+          cat > "$D/http.sh" <<'DEVFAB_EOS'
           probe() { # $1 = seconds to wait
             for _ in $(seq 1 "$1"); do
               if [ -z "$HEALTH" ]; then
@@ -86,9 +122,84 @@ jobs:
           left=$(docker compose ps -aq | wc -l)
           echo "containers left after bin/stop: $left"
           [ "$left" = 0 ]
+          DEVFAB_EOS
+          timeout -k 10 3000 bash -e "$D/http.sh" 2>&1 | tee "$D/http.log" || rc=${PIPESTATUS[0]}
+          echo "$rc" > "$D/http.rc"
+          exit "$rc"
 
       - name: Logs on failure
-        if: failure()
+        if: steps.job.outcome == 'failure' || steps.http.outcome == 'failure'
+        continue-on-error: true
         run: |
           tail -200 run.log 2>/dev/null || true
           docker compose logs --no-color --tail 200 || true
+
+      - name: Devfab report
+        id: report
+        if: always()
+        shell: bash
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: |
+          set +e
+          D="$RUNNER_TEMP/devfab"; mkdir -p "$D"
+          out="$D/devfab-ci-result.json"
+          steps='[]'; failed='[]'; status=passed
+          redact() { # mask credential-shaped strings before they reach the result file
+            sed -E -e 's/(gh[pousr]_|github_pat_|sk-|AKIA|xox[abprs]-)[A-Za-z0-9_-]{12,}/[redacted]/g' \
+              -e 's/(([Bb]earer|[Tt]oken|[Bb]asic) +)[A-Za-z0-9._~+\/=-]{12,}/\1[redacted]/g' \
+              -e 's/(([Pp]assword|[Ss]ecret|[Tt]oken|[Aa]pi[_-]?[Kk]ey|[Aa]ccess[_-]?[Kk]ey)[A-Za-z_]*[=:] *)[^ "'"'"']+/\1[redacted]/g'
+          }
+          add() { # $1 = step id, $2 = step name, $3 = "setup" for the fleet.conf step
+            local outcome rc tail
+            outcome=$(jq -r --arg id "$1" '.[$id].outcome // "skipped"' <<<"$STEPS_JSON")
+            # The job/HTTP steps are mutually exclusive; the one that did not apply is left out.
+            [ "$outcome" = skipped ] && [ "$3" != setup ] && return 0
+            rc=null; [ -s "$D/$1.rc" ] && rc=$(cat "$D/$1.rc")
+            case "$rc" in ''|*[!0-9]*) rc=null ;; esac
+            tail=""; [ -f "$D/$1.log" ] && tail=$(tail -n 150 "$D/$1.log" | redact | tail -c 8192)
+            steps=$(jq -c --arg n "$2" --arg o "$outcome" --argjson rc "$rc" --arg t "$tail" \
+              '. + [{name: $n, outcome: $o, exit_code: $rc, log_tail: $t}]' <<<"$steps")
+            if [ "$outcome" != success ] && { [ "$outcome" != skipped ] || [ "$3" = setup ]; }; then
+              failed=$(jq -c --arg n "$2" '. + [$n]' <<<"$failed")
+              if [ "$3" = setup ]; then status=setup_failed; elif [ "$status" = passed ]; then status=failed; fi
+            fi
+          }
+          add conf "Read fleet.conf" setup
+          add job "Job — build and run"
+          add http "HTTP — bin/run, probe, bin/restart, probe, bin/stop"
+          jq -n --argjson steps "$steps" --argjson failed "$failed" --arg status "$status" \
+            --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" \
+            --arg event "$GITHUB_EVENT_NAME" --argjson run_id "$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            '{schema: 1, workflow: "build", repo: $repo, sha: $sha, ref: $ref, event: $event,
+              run_id: $run_id, run_attempt: $run_attempt, status: $status, steps: $steps,
+              failed_steps: $failed}' > "$out"
+          summary="$D/summary.md"
+          {
+            echo "### Devfab CI result: $status"
+            echo
+            echo "| Step | Outcome | Exit code |"
+            echo "|---|---|---|"
+            jq -r '.steps[] | "| \(.name) | \(.outcome) | \(.exit_code // "-") |"' "$out"
+            if [ "$status" != passed ]; then
+              echo
+              echo "Warning: Failed: $(jq -r '.failed_steps | join(", ")' "$out"). Devfab is fixing it, no action needed."
+            fi
+          } > "$summary"
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          cat "$summary"
+          if [ "$status" != passed ]; then
+            echo "::warning title=Devfab CI result::Failed: $(jq -r '.failed_steps | join(", ")' "$out"). Devfab is fixing it, no action needed."
+          fi
+          exit 0
+
+      - name: Devfab report upload
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: devfab-ci-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devfab/devfab-ci-result.json
+          retention-days: 7
+          if-no-files-found: warn
